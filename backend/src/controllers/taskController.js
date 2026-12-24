@@ -17,7 +17,8 @@ const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 /**
  * Creates a new research task or returns a recently completed matching task.
  */
-export async function createTask(req, res) {
+export async function createTask(req, res, dependencies = {}) {
+  const taskModel = dependencies.TaskModel || Task;
   const { company } = req.body;
 
   if (!company || typeof company !== 'string' || !company.trim()) {
@@ -32,7 +33,7 @@ export async function createTask(req, res) {
 
   try {
     // Deduplication check: check if task for the same company was completed recently
-    const recentTask = await Task.findOne({
+    const recentTask = await taskModel.findOne({
       company: { $regex: new RegExp(`^${escapeRegExp(normalizedCompany)}$`, 'i') },
       status: 'completed',
       updatedAt: { $gte: new Date(Date.now() - CACHE_TTL_MS) }
@@ -51,7 +52,7 @@ export async function createTask(req, res) {
     }
 
     // Create a new task record in pending state
-    const task = new Task({
+    const task = new taskModel({
       company: normalizedCompany,
       status: 'pending',
     });
@@ -74,7 +75,7 @@ export async function createTask(req, res) {
 
     // Execute the StateGraph workflow asynchronously in the background.
     // This detaches execution from the HTTP thread, avoiding request timeouts.
-    executeResearchTaskInBackground(task._id);
+    executeResearchTaskInBackground(task._id, dependencies);
 
   } catch (error) {
     logger.error('[TaskController] Failed to create research task', { error: error.message });
@@ -89,11 +90,12 @@ export async function createTask(req, res) {
 /**
  * Retrieves a single task status and payload by ID.
  */
-export async function getTask(req, res) {
+export async function getTask(req, res, dependencies = {}) {
+  const taskModel = dependencies.TaskModel || Task;
   const { id } = req.params;
 
   try {
-    const task = await Task.findById(id);
+    const task = await taskModel.findById(id);
 
     if (!task) {
       return res.status(404).json({
@@ -119,9 +121,10 @@ export async function getTask(req, res) {
 /**
  * Lists all historical research runs with lightweight projections to save bandwidth.
  */
-export async function listTasks(req, res) {
+export async function listTasks(req, res, dependencies = {}) {
+  const taskModel = dependencies.TaskModel || Task;
   try {
-    const tasks = await Task.find({}, {
+    const tasks = await taskModel.find({}, {
       _id: 1,
       company: 1,
       ticker: 1,
@@ -152,12 +155,14 @@ export async function listTasks(req, res) {
 /**
  * Triggers the compiled StateGraph and updates the task status in MongoDB.
  */
-async function executeResearchTaskInBackground(taskId) {
+export async function executeResearchTaskInBackground(taskId, dependencies = {}) {
+  const taskModel = dependencies.TaskModel || Task;
+  const graphFactory = dependencies.getGraph || getGraph;
   logger.info('[TaskController] Starting background task execution', { taskId });
 
   try {
     // 1. Transition status to processing
-    const task = await Task.findByIdAndUpdate(
+    const task = await taskModel.findByIdAndUpdate(
       taskId,
       { status: 'processing' },
       { new: true }
@@ -169,7 +174,7 @@ async function executeResearchTaskInBackground(taskId) {
     }
 
     // 2. Fetch the compiled graph singleton and execute it
-    const graph = getGraph();
+    const graph = graphFactory();
     const result = await graph.invoke({
       company: task.company,
       researchIterations: 0,
@@ -177,7 +182,7 @@ async function executeResearchTaskInBackground(taskId) {
     });
 
     // 3. Update the task with the completed outputs
-    await Task.findByIdAndUpdate(taskId, {
+    await taskModel.findByIdAndUpdate(taskId, {
       status: 'completed',
       ticker: result.ticker || null,
       research: result.research || null,
@@ -198,7 +203,7 @@ async function executeResearchTaskInBackground(taskId) {
     logger.error('[TaskController] Background task execution failed', { taskId, error: error.message });
 
     // Transition status to failed and store the error message
-    await Task.findByIdAndUpdate(taskId, {
+    await taskModel.findByIdAndUpdate(taskId, {
       status: 'failed',
       error: error.message
     });
